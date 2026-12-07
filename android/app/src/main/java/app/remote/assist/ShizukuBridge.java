@@ -23,7 +23,7 @@ final class ShizukuBridge {
     }
     private static final Handler main=new Handler(Looper.getMainLooper());
     private static boolean binding;
-    private static final Shizuku.UserServiceArgs args=new Shizuku.UserServiceArgs(new ComponentName("app.remote.assist",ShizukuCaptureAgent.class.getName())).daemon(false).processNameSuffix("capture").debuggable(false).version(7);
+    private static final Shizuku.UserServiceArgs args=new Shizuku.UserServiceArgs(new ComponentName("app.remote.assist",ShizukuCaptureAgent.class.getName())).daemon(false).processNameSuffix("capture").debuggable(false).version(8);
     private static final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName n,IBinder binder){agent=ICaptureAgent.Stub.asInterface(binder);binding=false;componentReady=false;prepare(agent);android.util.Log.i("RemoteAssist","Shizuku capture bound");}
         public void onServiceDisconnected(ComponentName n){agent=null;componentReady=false;binding=false;if(TrustedDevices.isEnabled())main.postDelayed(ShizukuBridge::bind,1000);}

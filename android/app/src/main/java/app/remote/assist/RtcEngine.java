@@ -53,14 +53,6 @@ final class RtcEngine {
     private final Map<Long, Long> inputSent = new HashMap<>();
     private double ackMs = -1;
     private boolean remoteLocked,remoteLockKnown,remoteSecure=true,remoteSecureKnown,noPasswordAttempted;
-    boolean uiSecureLock(){return !remoteSecureKnown||remoteSecure;}
-    boolean uiLocked(){return remoteLocked;}
-    boolean uiLockKnown(){return remoteLockKnown;}
-    boolean uiFrameReady(){return !closed&&connected&&session.canOperate()&&receivedFrames>0&&(!waitingRecoveryFrame||receivedFrames>recoveryFrameBaseline)&&(!awaitingUnlockFrame||receivedFrames>unlockFrameBaseline);}
-    boolean uiUnlockPending(){return unlocking;}
-    void uiQueryUnlock(){queryUnlock();}
-    String uiPath(){return pathLabel;}
-    private boolean unlocking;
     private boolean hostPinBusy;
     private long unlockSequence;
     private long lastUnlockRequest;
@@ -68,6 +60,7 @@ final class RtcEngine {
     private long prepareSerial;
     private java.util.function.Consumer<Boolean> prepareCallback;
     private final Map<Long,Integer> unlockResults=new LinkedHashMap<>();
+    private volatile long capturedFrames;
     private CapturerObserver captureObserver;
     private volatile long receivedFrames;
     private long lastRefresh, connectedAt, unlockFrameBaseline, recoveryFrameBaseline;
@@ -79,7 +72,6 @@ final class RtcEngine {
     private final java.util.concurrent.ExecutorService secureInputWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
     volatile int remoteWidth, remoteHeight;
     private volatile int captureWidth, captureHeight;
-    private VideoSink renderer;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private static double number(Object v) { return v instanceof Number ? ((Number)v).doubleValue() : 0; }
     private final Runnable stats = new Runnable() {
@@ -139,6 +131,7 @@ final class RtcEngine {
         public void run() {
             if(closed)return;
             if(session.host)publishScreenState();
+            if(session.host&&session.trustRequested&&connected&&channel!=null&&channel.state()==DataChannel.State.OPEN&&capturedFrames>0&&HostReadiness.operation(session.context)&&HostReadiness.notifications(session.context))session.send(Session.object("type","pairing-ready"));
             if(session.host && connected && session.canOperate() && !inputPaused){
                 // Host monotonic lease prevents delayed buffered inputs after a network stall.
                 lease=UUID.randomUUID().toString();leaseIssued=android.os.SystemClock.elapsedRealtime();
@@ -181,7 +174,7 @@ final class RtcEngine {
                     Log.i("RemoteAssist", "ICE=" + state);
                     if(connected){connectedAt=android.os.SystemClock.elapsedRealtime();long baseline=receivedFrames;recoveryFrameBaseline=baseline;waitingRecoveryFrame=true;
                         if(!session.host)handler.postDelayed(()->{if(!closed&&connected&&receivedFrames==baseline){session.status("重连后尚无新帧，正在刷新采集…");mediaRefresh();}},5000);
-                        handler.removeCallbacks(stats);handler.post(stats);session.mediaConnected();if(unlocking)queryUnlock();}
+                        handler.removeCallbacks(stats);handler.post(stats);session.mediaConnected();}
                     if(state==PeerConnection.IceConnectionState.DISCONNECTED || state==PeerConnection.IceConnectionState.FAILED){
                         session.recover("视频网络中断，正在恢复原会话…");handler.postDelayed(() -> {if(!closed&&!connected)requestRecovery();},2000);
                     }
@@ -196,7 +189,7 @@ final class RtcEngine {
             public void onDataChannel(DataChannel c) { attachChannel(c); }
             public void onRenegotiationNeeded() {}
             public void onAddTrack(RtpReceiver r, MediaStream[] streams) {
-                if (r.track() instanceof VideoTrack) { remoteTrack = (VideoTrack)r.track();remoteTrack.addSink(frameMonitor); if (renderer != null) remoteTrack.addSink(renderer); }
+                // Host never receives or renders a remote video track.
             }
         });
         if (pc == null) throw new IllegalStateException("WebRTC init failed");
@@ -222,10 +215,16 @@ final class RtcEngine {
         return awaitingUnlockFrame?"已解锁 · 等待后续画面":receivedFrames==0?"控制已连接 · 等待视频首帧":"已收到视频 · "+(remoteLocked?"设备锁定":"设备未锁定");
     }
     static String qualityName(int q){return q==0?"省流":q==2?"高清":"均衡";}
+    private boolean qualityRestartScheduled;
     void setQuality(int q){
-        if(q<0||q>2)return;quality=q;
+        if(q<0||q>2)return;boolean changed=quality!=q;quality=q;
         session.context.getSharedPreferences("remote",0).edit().putInt("quality",q).apply();
-        if(session.host)applyQuality();else sendData(Session.object("type","quality","value",q));
+        applyQuality();
+        if(changed&&capturer instanceof ActivatedCapturer)scheduleQualityRestart();
+    }
+    private void scheduleQualityRestart(){
+        if(closed||qualityRestartScheduled)return;qualityRestartScheduled=true;
+        handler.postDelayed(()->{qualityRestartScheduled=false;if(closed||!session.canOperate())return;if(hostPinBusy){scheduleQualityRestart();return;}pauseInput();try{capturer.stopCapture();}catch(InterruptedException e){Thread.currentThread().interrupt();return;}capturer.dispose();capturer=new ActivatedCapturer(session);capturedFrames=0;geometry="";capturer.initialize(helper,session.context,captureObserver);capturer.startCapture(captureWidth,captureHeight,30);resumeInput();},150);
     }
     private void applyQuality(){
         if(videoSender==null)return;
@@ -260,10 +259,6 @@ final class RtcEngine {
         pc.createOffer(new SdpAdapter(){public void onCreateSuccess(SessionDescription d){setLocal(d);}},constraints);
         handler.postDelayed(()->{if(!closed&&attempt==recoveryAttempt&&!connected&&session.signalOnline&&session.peerOnline)scheduleRecovery();},21000);
     }
-    void controllerReady() {
-        if(closed)return;session.send(Session.object("type", "ready"));session.flushSignals();
-        if(!remoteDescription)handler.postDelayed(this::controllerReady,2000);
-    }
     void startCapture(Intent data) {
         source = factory.createVideoSource(true);
         helper = SurfaceTextureHelper.create("RemoteCapture", egl.getEglBaseContext());
@@ -278,6 +273,7 @@ final class RtcEngine {
             public void onCapturerStarted(boolean ok) { delegate.onCapturerStarted(ok); }
             public void onCapturerStopped() { delegate.onCapturerStopped(); }
             public void onFrameCaptured(VideoFrame frame) {
+                capturedFrames++;
                 int w = frame.getRotatedWidth(), h = frame.getRotatedHeight();
                 if (w != captureWidth || h != captureHeight || geometry.isEmpty()) {
                     captureWidth = w; captureHeight = h; geometry = UUID.randomUUID().toString();
@@ -304,8 +300,6 @@ final class RtcEngine {
             Log.i("RemoteAssist", "capture resized="+width+"x"+height);
         }
     }
-    void detachRenderer(VideoSink sink){if(renderer==sink)render(null);}
-    void render(VideoSink sink) { if (renderer == sink) return; if (remoteTrack != null && renderer != null) remoteTrack.removeSink(renderer); renderer = sink; if (remoteTrack != null && renderer != null) remoteTrack.addSink(renderer); }
     private void sendGeometry() {
         sendData(Session.object("type", "geometry", "width", captureWidth, "height", captureHeight, "geometry", geometry));
     }
@@ -319,15 +313,7 @@ final class RtcEngine {
                 handler.post(() -> {
                 try {
                     JSONObject m = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-                    if (!session.host && m.optString("type").equals("geometry")) {
-                        remoteWidth = m.optInt("width"); remoteHeight = m.optInt("height"); geometry = m.optString("geometry");
-                        Log.i("RemoteAssist", "geometry=" + remoteWidth + "x" + remoteHeight);
-                    } else if(!session.host && m.optString("type").equals("lock-state")){
-                        remoteLocked=m.optBoolean("locked");remoteLockKnown=true;remoteSecureKnown=m.has("secure");remoteSecure=m.optBoolean("secure",true);
-                    } else if(!session.host && m.optString("type").equals("prepare-result")){
-                        if(m.optLong("seq",-1)!=prepareSerial)return;prepareUntil=m.optBoolean("ready")?android.os.SystemClock.elapsedRealtime()+25000:0;
-                        if(prepareCallback!=null){java.util.function.Consumer<Boolean> cb=prepareCallback;prepareCallback=null;cb.accept(prepareUntil>0);}
-                    } else if(session.host && m.optString("type").equals("prepare-unlock")){
+                    if(session.host && m.optString("type").equals("prepare-unlock")){
                         if(!secureAllowed(m)||hostPinBusy)return;long seq=m.optLong("seq");
                         secureInputWorker.execute(()->{boolean ready=false;try{if(!closed&&session.canOperate()&&ShizukuBridge.agent!=null)ready=ShizukuBridge.agent.prepareUnlock();}catch(Exception ignored){}boolean ok=ready;handler.post(()->sendData(Session.object("type","prepare-result","ready",ok,"seq",seq)));});
                     } else if(session.host && m.optString("type").equals("unlock-query")){
@@ -335,22 +321,10 @@ final class RtcEngine {
                         sendData(Session.object("type","unlock-result","result",result==null?-2:result,"seq",seq));
                     } else if(session.host && m.optString("type").equals("capture-refresh")){
                         if(session.canOperate()&&session.sessionId.equals(m.optString("session"))&&m.optInt("revision",-1)==session.revision)refreshCapture();
-                    } else if(!session.host && m.optString("type").equals("unlock-result")){
-                        if(!unlocking||m.optLong("seq",-1)!=unlockSequence)return;
-                        int result=m.optInt("result",2);if(result==-1){session.status("设备正在验证，不重发密码");return;}
-                        unlocking=false;if(result==0){awaitingUnlockFrame=true;unlockFrameBaseline=receivedFrames;handler.postDelayed(()->{if(!closed&&awaitingUnlockFrame&&receivedFrames==unlockFrameBaseline)mediaRefresh();},4000);}
-                        session.status(result==0?"设备已解锁，等待后续画面…":result==1?"设备仍锁定，请检查密码；不会自动重试":result==3?"操作过于频繁，请稍后重试":result==-2?"设备未记录本次执行结果，请核对状态；未重发密码":"安全输入失败或连接中断；不会自动重试");
                     } else if(session.host && m.optString("type").equals("secure-pin")) {
                         receivePin(m,bytes);
-                    } else if(!session.host && m.optString("type").equals("lease")) {
-                        if(m.optInt("revision",-1)==session.revision && geometry.equals(m.optString("geometry"))){lease=m.optString("lease");lastLease=android.os.SystemClock.elapsedRealtime();}
                     } else if(session.host && m.optString("type").equals("quality") && session.canOperate()) {
                         setQuality(m.optInt("value",1));
-                    } else if(!session.host && m.optString("type").equals("quality-applied")) {
-                        quality=m.optInt("value",quality);Log.i("RemoteAssist","remote quality="+qualityName(quality)+" ok="+m.optBoolean("ok"));
-                    } else if(!session.host && m.optString("type").equals("result")) {
-                        Long start=inputSent.remove(m.optLong("seq"));if(start!=null)ackMs=android.os.SystemClock.elapsedRealtime()-start;
-                        Log.i("RemoteAssist","operation ack="+m.optBoolean("ok"));
                     } else if (session.host && m.optString("type").equals("input")) {
                         if (closed || !connected || inputPaused || !session.canOperate() || !session.allowControl || !geometry.equals(m.optString("geometry")) || m.optInt("revision",-1)!=session.revision) return;
                         Long issued=validLeases.get(m.optString("lease"));
@@ -406,13 +380,6 @@ final class RtcEngine {
         if(!session.sessionId.equals(m.optString("session"))||m.optInt("revision",-1)!=session.revision)return false;
         Long issued=validLeases.get(m.optString("lease"));return issued!=null&&android.os.SystemClock.elapsedRealtime()-issued<=2500;
     }
-    void prepareUnlock(java.util.function.Consumer<Boolean> callback){
-        if(closed||!session.canOperate()||!remoteLocked||unlocking){callback.accept(false);return;}
-        prepareCallback=callback;prepareSerial=++sequence;long serial=prepareSerial;
-        if(!sendData(Session.object("type","prepare-unlock","session",session.sessionId,"revision",session.revision,"lease",lease,"seq",serial))){prepareCallback=null;callback.accept(false);return;}
-        handler.postDelayed(()->{if(prepareCallback!=null&&serial==prepareSerial){java.util.function.Consumer<Boolean> cb=prepareCallback;prepareCallback=null;cb.accept(false);}},5000);
-    }
-    private void queryUnlock(){if(!closed&&unlocking)sendData(Session.object("type","unlock-query","seq",unlockSequence,"session",session.sessionId,"revision",session.revision,"lease",lease));}
     private void receivePin(JSONObject m,byte[] packet){
         byte[] digits=null;
         try{
@@ -432,27 +399,6 @@ final class RtcEngine {
                 int value=result;handler.post(()->{hostPinBusy=false;unlockResults.put(seq,value);if(!closed&&epoch==inputEpoch){Log.i("RemoteAssist","secure unlock result="+value);sendData(Session.object("type","unlock-result","result",value,"seq",seq));}});
             });
         }finally{m.remove("digits");Arrays.fill(packet,(byte)0);if(digits!=null)Arrays.fill(digits,(byte)0);}
-    }
-    boolean submitPin(char[] pin){
-        try{
-            if(closed||!connected||inputPaused||!session.canOperate()||session.host||!session.allowControl||!session.trustedSession||!remoteLocked||unlocking||lease.isEmpty()||android.os.SystemClock.elapsedRealtime()-lastLease>2000)return false;
-            if(android.os.SystemClock.elapsedRealtime()>prepareUntil){prepareUnlock(ok->session.status(ok?"解锁准备已更新，请重新输入密码":"解锁准备失败，密码未发送"));return false;}
-            if(pin.length<4||pin.length>16)return false;
-            JSONArray digits=new JSONArray();for(char c:pin){if(c<'0'||c>'9')return false;digits.put(c-'0');}
-            unlockSequence=++sequence;JSONObject message=Session.object("type","secure-pin","digits",digits,"seq",unlockSequence,"session",session.sessionId,"revision",session.revision,"lease",lease);
-            boolean sent=sendData(message);message.remove("digits");
-            if(sent){prepareUntil=0;unlocking=true;lastUnlockRequest=android.os.SystemClock.elapsedRealtime();long attempt=lastUnlockRequest;
-                for(int delay:new int[]{4000,7000,11000})handler.postDelayed(()->{if(unlocking&&lastUnlockRequest==attempt)queryUnlock();},delay);
-                handler.postDelayed(()->{if(unlocking&&lastUnlockRequest==attempt){unlocking=false;session.status("解锁结果仍未知，请核对状态；没有重发密码");}},15000);
-            }
-            return sent;
-        }finally{Arrays.fill(pin,'\0');}
-    }
-    void input(String action, float x, float y, float endX, float endY, long duration) {
-        if (closed || !connected || inputPaused || !session.canOperate() || session.host || !session.allowControl || geometry.isEmpty() || lease.isEmpty() || android.os.SystemClock.elapsedRealtime()-lastLease>2000) return;
-        long seq=++sequence;
-        boolean sent=sendData(Session.object("type", "input", "action", action, "x", x, "y", y, "endX", endX, "endY", endY, "duration", duration, "geometry", geometry, "seq", seq, "lease",lease,"revision",session.revision));
-        if(sent){if(inputSent.size()>64)inputSent.clear();inputSent.put(seq,android.os.SystemClock.elapsedRealtime());}
     }
     private boolean sendData(JSONObject m) {
         DataChannel c = channel; if (closed || c == null || c.state() != DataChannel.State.OPEN || c.bufferedAmount() > 16384) return false;
@@ -502,7 +448,7 @@ final class RtcEngine {
         if (closed) return;pauseInput(); closed = true;cancelUnlock=true;secureInputWorker.shutdownNow(); handler.removeCallbacksAndMessages(null);
         if (capturer != null) { try { capturer.stopCapture(); capturer.dispose(); } catch (Exception ignored) {} }
         if (channel != null) { channel.unregisterObserver(); channel.close(); channel.dispose(); }
-        if (remoteTrack != null){remoteTrack.removeSink(frameMonitor);if(renderer!=null)remoteTrack.removeSink(renderer);}
+        
         pc.close(); pc.dispose();
         if (localTrack != null) localTrack.dispose(); if (source != null) source.dispose(); if (helper != null) helper.dispose();
         factory.dispose(); egl.release();

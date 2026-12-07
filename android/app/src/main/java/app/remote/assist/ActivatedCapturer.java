@@ -25,7 +25,8 @@ final class ActivatedCapturer implements VideoCapturer {
     private final android.os.Handler frameHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable repeatFrame=new Runnable(){public void run(){if(!stopped&&helper!=null){if(hasTexture&&screenOn)helper.forceFrame();frameHandler.postDelayed(this,500);}}};
     private int maxSize=1152,fps=30,bitrate=2000000;
-    ActivatedCapturer(Session s){session=s;}
+    ActivatedCapturer(Session s){session=s;setProfile(s.context.getSharedPreferences("remote",0).getInt("quality",1));}
+    void setProfile(int q){maxSize=q==0?720:q==2?1600:960;fps=q==0?20:30;bitrate=q==0?900000:q==2?4000000:1600000;}
     static boolean available(){return ShizukuBridge.available();}
     public void initialize(SurfaceTextureHelper h,Context c,CapturerObserver o){helper=h;observer=o;}
     public void startCapture(int width,int height,int framerate){
@@ -43,13 +44,19 @@ final class ActivatedCapturer implements VideoCapturer {
             helper.setTextureSize(width,height);surface=new Surface(helper.getSurfaceTexture());
             codec=MediaCodec.createDecoderByType("video/avc");
             MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,4000000);
+            if(android.os.Build.VERSION.SDK_INT>=30&&codec.getCodecInfo().getCapabilitiesForType("video/avc").isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))format.setInteger(MediaFormat.KEY_LOW_LATENCY,1);
             codec.configure(format,surface,null,0);codec.start();observer.onCapturerStarted(true);
             MediaCodec decoder=codec;draining=true;
             outputReader=new Thread(()->{
                 MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
                 try{while(draining&&!stopped){
                     int index=decoder.dequeueOutputBuffer(info,10000);
-                    if(index>=0)decoder.releaseOutputBuffer(index,true);
+                    if(index>=0){
+                        int next;
+                        while((next=decoder.dequeueOutputBuffer(info,0))>=0){decoder.releaseOutputBuffer(index,false);index=next;}
+                        if(next==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){MediaFormat f=decoder.getOutputFormat();helper.setTextureSize(f.getInteger(MediaFormat.KEY_WIDTH),f.getInteger(MediaFormat.KEY_HEIGHT));}
+                        decoder.releaseOutputBuffer(index,true);
+                    }
                     else if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){MediaFormat f=decoder.getOutputFormat();int w=f.getInteger(MediaFormat.KEY_WIDTH),h=f.getInteger(MediaFormat.KEY_HEIGHT);helper.setTextureSize(w,h);}
                 }}catch(Exception ignored){}
             },"CaptureDecoderOutput");outputReader.start();frameHandler.post(repeatFrame);

@@ -62,8 +62,11 @@ public final class ShizukuCaptureAgent extends ICaptureAgent.Stub {
     private volatile boolean cancelPin;
     private Object inputManager;
     private java.lang.reflect.Method inject;
-    private boolean key(int code)throws Exception{
+    private synchronized void ensureInput() throws Exception {
         if(inputManager==null){Class<?> c=Class.forName(android.os.Build.VERSION.SDK_INT>=34?"android.hardware.input.InputManagerGlobal":"android.hardware.input.InputManager");inputManager=c.getMethod("getInstance").invoke(null);inject=c.getMethod("injectInputEvent",android.view.InputEvent.class,int.class);}
+    }
+    private boolean key(int code)throws Exception{
+        ensureInput();
         long now=SystemClock.uptimeMillis();
         for(int action:new int[]{android.view.KeyEvent.ACTION_DOWN,android.view.KeyEvent.ACTION_UP}){
             android.view.KeyEvent event=new android.view.KeyEvent(now,now,action,code,0,0,android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,0,0,android.view.InputDevice.SOURCE_KEYBOARD);
@@ -129,12 +132,19 @@ public final class ShizukuCaptureAgent extends ICaptureAgent.Stub {
     public boolean gesture(int x,int y,int endX,int endY,int duration){
         if(x<0||y<0||endX<0||endY<0||x>8192||y>8192||endX>8192||endY>8192||duration<0||duration>1500)return false;
         try{
-            java.lang.Process p=duration==0?new ProcessBuilder("/system/bin/input","tap",Integer.toString(x),Integer.toString(y)).start():new ProcessBuilder("/system/bin/input","swipe",Integer.toString(x),Integer.toString(y),Integer.toString(endX),Integer.toString(endY),Integer.toString(duration)).start();return p.waitFor()==0;
+            ensureInput();long down=SystemClock.uptimeMillis();
+            if(!motion(down,down,android.view.MotionEvent.ACTION_DOWN,x,y))return false;
+            try{int steps=Math.max(1,duration/16);for(int i=1;duration>0&&i<=steps;i++){long target=down+(long)duration*i/steps;long wait=target-SystemClock.uptimeMillis();if(wait>0)Thread.sleep(wait);float t=(float)i/steps;if(!motion(down,SystemClock.uptimeMillis(),android.view.MotionEvent.ACTION_MOVE,x+(endX-x)*t,y+(endY-y)*t))return false;}}
+            finally{motion(down,SystemClock.uptimeMillis(),android.view.MotionEvent.ACTION_UP,endX,endY);}return true;
         }catch(Exception e){return false;}
+    }
+    private boolean motion(long down,long time,int action,float x,float y)throws Exception{
+        android.view.MotionEvent event=android.view.MotionEvent.obtain(down,time,action,x,y,0);event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        try{return Boolean.TRUE.equals(inject.invoke(inputManager,event,2));}finally{event.recycle();}
     }
     public void cancelSecureInput(){cancelPin=true;preparedUntil=0;}
     public boolean wake(){
-        try{java.lang.Process p=new ProcessBuilder("/system/bin/input","keyevent","224").start();return p.waitFor()==0;}catch(Exception e){return false;}
+        try{return key(android.view.KeyEvent.KEYCODE_WAKEUP);}catch(Exception e){return false;}
     }
     public void destroy(){stop();System.exit(0);}
 }

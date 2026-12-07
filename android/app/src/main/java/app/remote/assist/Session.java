@@ -61,38 +61,27 @@ public final class Session {
         });
     }
     public void begin(String endpoint,boolean isHost,String pairing){
+        if(!isHost){status("安卓App只作为被控端，请使用浏览器控制");return;}
         stop("重新连接",true);generation++;trustedSession=false;code="";pairingDeadline=0;pairingPending=false;
         server=endpoint.replaceAll("/+$","");host=isHost;allowControl=false;running=true;authorized=false;iceRequested=false;iceRetries=0;
         signalOnline=false;peerOnline=false;revision=0;sessionId="";auth="";deadline=0;recoveryStart=0;retries=0;
         registerNetwork();status(isHost?"正在生成配对码…":"正在申请连接…");if(isHost)ui().pair("");
-        Result created=new Result(){public void success(JSONObject o){code=host?o.optString("code"):pairing;auth=o.optString(host?"hostToken":"controllerToken");if(host)pairingDeadline=SystemClock.elapsedRealtime()+Math.max(0,o.optLong("expires")-System.currentTimeMillis());openSocket();if(host)ui().pair(code);}public void error(String e){stop(e,false);}};
-        post(isHost?"/rooms":"/rooms/"+pairing+"/join",isHost?new JSONObject():object("label",android.os.Build.MODEL),false,created);
+        Result created=new Result(){public void success(JSONObject o){code=o.optString("code");auth=o.optString("hostToken");pairingDeadline=SystemClock.elapsedRealtime()+Math.max(0,o.optLong("expires")-System.currentTimeMillis());openSocket();ui().pair(code);}public void error(String e){stop(e,false);}};
+        post("/rooms",new JSONObject(),false,created);
     }
-    private android.content.SharedPreferences controllerState(){return context.getSharedPreferences("controller-session",Context.MODE_PRIVATE);}
-    boolean hasSavedController(){return !controllerState().getString("code","").isEmpty()&&controllerState().getLong("expires",0)>System.currentTimeMillis();}
-    private void saveController(long expires){
-        if(host||!trustedSession||auth.isEmpty())return;
-        controllerState().edit().putString("server",server).putString("code",code).putString("token",auth).putLong("expires",expires).commit();
-    }
-    boolean restoreController(){
-        if(running||!hasSavedController())return false;
-        android.content.SharedPreferences p=controllerState();
-        beginTrusted(p.getString("server",BuildConfig.DEFAULT_SERVER),false,object("code",p.getString("code",""),"controllerToken",p.getString("token",""),"expires",p.getLong("expires",0),"resume",true));
-        status("正在恢复上次控制会话…");ControllerService.start(context);return true;
-    }
-    void resumeController(){
-        if(!running||host)return;
-        ControllerService.start(context);
-        if(!signalOnline&&ws==null){status("正在恢复原控制会话…");scheduleRetry(0);}
-        else if(authorized&&!canOperate()&&rtc!=null)rtc.requestRecovery();
+    void retireNativeController(){
+        if(running&&!host)stop("安卓控制端已移除，请使用浏览器",true);
+        context.getSharedPreferences("controller-session",Context.MODE_PRIVATE).edit().clear().apply();
+        TrustedDevices.prefs(context).edit().remove("controllerId").remove("controllerKey").remove("controllerRequestId").apply();
     }
     public void beginTrusted(String endpoint,boolean isHost,JSONObject data){
-        if(running&&host==isHost&&code.equals(data.optString("code"))){if(!host)resumeController();return;}
+        if(!isHost){status("安卓控制端已移除");return;}
+        if(running&&host&&code.equals(data.optString("code")))return;
         stop("建立可信设备会话",true);generation++;trustedSession=true;openingRetries=data.optBoolean("resume")?1:0;
         server=endpoint;host=isHost;running=true;authorized=false;allowControl=false;iceRequested=false;iceRetries=0;
         signalOnline=false;peerOnline=false;revision=0;sessionId="";deadline=0;recoveryStart=0;retries=0;trustRequested=false;
         code=data.optString("code");auth=data.optString(isHost?"hostToken":"controllerToken");
-        registerNetwork();saveController(data.optLong("expires",System.currentTimeMillis()+300000));openSocket();
+        registerNetwork();openSocket();
     }
     private void prepareTrusted(JSONObject m,int attempt,int epoch){
         if(epoch!=generation||!running)return;
@@ -153,7 +142,7 @@ public final class Session {
         try{
             JSONObject m=new JSONObject(raw);String t=m.optString("type");if(!t.equals("pong")&&!t.equals("candidate"))Log.i("RemoteAssist","signal="+t);
             if(t.equals("pong")){lastPong=SystemClock.elapsedRealtime();snapshot(m);if(!peerOnline&&authorized)recover("对端离线，等待原会话恢复…");return;}
-            if(t.equals("bound-device")){TrustedDevices.save(this,m);trustedSession=true;if(!host)saveController(System.currentTimeMillis()+Math.max(0,deadline-SystemClock.elapsedRealtime()));return;}
+            if(t.equals("bound-device")){TrustedDevices.save(this,m);trustedSession=true;trustRequested=false;return;}
             if(t.equals("trusted-request")){
                 prepareTrusted(m,0,generation);return;
             }
@@ -166,13 +155,13 @@ public final class Session {
                 authorized=true;sessionId=id;
                 deadline=SystemClock.elapsedRealtime()+Math.max(0,m.optLong("expires")-m.optLong("serverTime",System.currentTimeMillis()));
                 int epoch=generation;main.postDelayed(()->{if(epoch==generation&&running)stop(trustedSession?"本次会话已结束，可再次一键连接":"本次会话已结束，请重新配对",true);},Math.max(1,deadline-SystemClock.elapsedRealtime()));
-                saveController(m.optLong("expires"));
                 ui().active(allowControl);status("已授权，正在建立视频连接…");
                 if(!iceRequested){iceRequested=true;post("/rooms/"+code+"/ice",new JSONObject(),true,new Result(){
                     public void success(JSONObject data){
                         if(!running)return;
                         rtc=new RtcEngine(Session.this,data.optJSONArray("iceServers"));
-                        if(host){if(CaptureService.projectionData==null && !ActivatedCapturer.available()){stop("采集服务未激活",true);return;}if(CaptureService.projectionData==null)try{ShizukuBridge.agent.wake();}catch(Exception ignored){}rtc.startCapture(CaptureService.projectionData);}else rtc.controllerReady();
+                        if(!ActivatedCapturer.available()){stop("采集服务未激活",true);return;}
+                        try{ShizukuBridge.agent.wake();}catch(Exception ignored){}rtc.startCapture(null);
                     }
                     public void error(String e){stop(e,true);}
                 });}return;
@@ -190,7 +179,11 @@ public final class Session {
     }
     final java.util.List<JSONObject> pending=new java.util.ArrayList<>();
     void flushSignals(){RtcEngine target=rtc;if(target==null)return;for(JSONObject m:new java.util.ArrayList<>(pending)){if(!running||rtc!=target)break;target.signal(m);}pending.clear();}
-    public void accept(boolean control){allowControl=control;send(object("type","accept","control",control,"trust",trustRequested));}
+    public void accept(boolean control){
+        if(!host||!running)return;
+        if(!HostReadiness.notifications(context)||(trustRequested&&!ActivatedCapturer.available())||(control&&!HostReadiness.operation(context))){reject();status("权限未完成，未建立绑定；请完成被控端设置后重试");return;}
+        allowControl=control;send(object("type","accept","control",control,"trust",trustRequested));
+    }
     public void reject(){send(object("type","reject"));stop("已拒绝连接",true);}
     void send(JSONObject m){
         if(authorized){try{m.put("revision",revision);}catch(JSONException ignored){}}
@@ -198,8 +191,7 @@ public final class Session {
     }
     public void stop(String reason,boolean notify){
         if(Looper.myLooper()!=Looper.getMainLooper()){main.post(()->stop(reason,notify));return;}
-        Log.i("RemoteAssist","stop="+reason);TrustedDevices.cancelConnect();
-        if(!host){controllerState().edit().clear().commit();TrustedDevices.clearControllerRequest(context);}
+        Log.i("RemoteAssist","stop="+reason);
         if(notify&&running&&!auth.isEmpty()){
             if(ws!=null)ws.send(object("type","end").toString());
             Request end=new Request.Builder().url(server+"/rooms/"+code+"/end").header("Authorization","Bearer "+auth).post(RequestBody.create("{}",MediaType.get("application/json"))).build();
