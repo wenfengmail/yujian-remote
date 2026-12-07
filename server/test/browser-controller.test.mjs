@@ -52,3 +52,12 @@ await vm.runInContext(`(async()=>{
  Remote.prototype.open=original;active.close();active=null;
 })()`,context);
 console.log('PASS repeated disconnect/one-click starts exactly one fresh connection each time');
+await vm.runInContext(`(async()=>{
+ const id='b'.repeat(32);devices=[];const r=new Remote({code:'55555555',controllerToken:'test',name:'test'});active=r;
+ await r.receive({type:'bound-device',deviceId:id,credential:'c'.repeat(64)});if(devices.length||await unseal('device:'+id))throw Error('saved before permissions/media ready');
+ r.identity='session';r.control=true;r.transportReady=()=>true;r.lastFrame=performance.now();
+ await r.receive({type:'bound-device',deviceId:id,credential:'c'.repeat(64)});if(devices.length!==1||!devices[0].id||!(await unseal('device:'+id)))throw Error('ready binding missing');
+ await r.receive({type:'bound-device',deviceId:id,credential:'c'.repeat(64)});if(devices.length!==1)throw Error('duplicate card');
+ r.close();active=null;
+})()`,context);
+console.log('PASS rejected early binding, successful media-ready binding, no duplicate card');

@@ -116,6 +116,18 @@ it("allows authenticated socket replacement but rejects ordinary duplicate socke
   const pong=waitMessage(a.host,"pong");a.host.send(JSON.stringify({type:"ping"}));expect((await pong).peersOnline).toBe(true);
   await SELF.fetch(`${a.url}/end`,{method:"POST",headers:{Authorization:`Bearer ${a.hostToken}`}});a.host.close();a.controller.close();response.webSocket!.close();
 });
+it("does not mint persistent trust until both endpoints are ready",async()=>{
+  const created=await SELF.fetch("https://example.com/rooms",{method:"POST",headers:{"CF-Connecting-IP":"pairing-readiness-test"}});const room=await created.json() as {code:string;hostToken:string};const url=`https://example.com/rooms/${room.code}`;
+  const hr=await SELF.fetch(url+"/ws",{headers:{Upgrade:"websocket",Authorization:`Bearer ${room.hostToken}`}});const host=hr.webSocket!;host.accept();
+  const joined=await SELF.fetch(url+"/join",{method:"POST",body:"{}",headers:{"CF-Connecting-IP":"pairing-readiness-test"}});const {controllerToken}=await joined.json() as {controllerToken:string};
+  const cr=await SELF.fetch(url+"/ws",{headers:{Upgrade:"websocket",Authorization:`Bearer ${controllerToken}`}});const controller=cr.webSocket!;controller.accept();
+  const accepted=waitMessage(controller,"accepted");host.send(JSON.stringify({type:"accept",control:true,trust:true}));await accepted;
+  await runInDurableObject(env.ROOMS.getByName(room.code),async (_instance,state)=>{expect((await state.storage.get<{trustDevice?:string}>("state"))?.trustDevice).toBeUndefined();});
+  const pong=waitMessage(host,"pong");host.send(JSON.stringify({type:"pairing-ready",revision:0}));host.send(JSON.stringify({type:"ping"}));await pong;
+  await runInDurableObject(env.ROOMS.getByName(room.code),async (_instance,state)=>{expect((await state.storage.get<{trustDevice?:string}>("state"))?.trustDevice).toBeUndefined();});
+  await SELF.fetch(url+"/end",{method:"POST",headers:{Authorization:`Bearer ${room.hostToken}`}});
+  await runInDurableObject(env.ROOMS.getByName(room.code),async (_instance,state)=>{expect((await state.storage.get<{trustDevice?:string}>("state"))?.trustDevice).toBeUndefined();});host.close();controller.close();
+});
 it("binds trust explicitly, authorizes only the controller key, and revokes it",async()=>{
   const response=await SELF.fetch("https://example.com/rooms",{method:"POST"});
   const room=await response.json() as {code:string;hostToken:string};const url=`https://example.com/rooms/${room.code}`;
@@ -123,7 +135,8 @@ it("binds trust explicitly, authorizes only the controller key, and revokes it",
   const join=await SELF.fetch(`${url}/join`,{method:"POST",body:"{}"});const {controllerToken}=await join.json() as {controllerToken:string};
   const cr=await SELF.fetch(`${url}/ws`,{headers:{Upgrade:"websocket",Authorization:`Bearer ${controllerToken}`}});const controller=cr.webSocket!;controller.accept();
   const hb=waitMessage(host,"bound-device"),cb=waitMessage(controller,"bound-device");
-  host.send(JSON.stringify({type:"accept",control:false,trust:true}));const [h,c]=await Promise.all([hb,cb]);
+  const accepted=waitMessage(controller,"accepted");host.send(JSON.stringify({type:"accept",control:false,trust:true}));await accepted;
+  host.send(JSON.stringify({type:"pairing-ready",revision:0}));controller.send(JSON.stringify({type:"pairing-ready",revision:0}));const [h,c]=await Promise.all([hb,cb]);
   expect(h.deviceId).toBe(c.deviceId);expect(h.credential).not.toBe(c.credential);
   const device=`https://example.com/devices/${h.deviceId}`;
   const auth=(key:unknown)=>({Authorization:`Bearer ${key}`});
