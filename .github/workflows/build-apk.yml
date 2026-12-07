@@ -1,0 +1,99 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Build installable debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle and validate wrapper
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+
+      - name: Ensure Android SDK packages
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}"
+          sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+
+      # Optional: configure this repository secret yourself to keep the same
+      # debug signature across builds. Never commit a keystore to the repository.
+      - name: Restore optional shared debug signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.YUJIAN_DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+          else
+            printf '%s\n' 'No shared signing key configured: this APK uses a runner-generated debug key.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build APK and run lint
+        working-directory: android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug lintDebug
+
+      - name: Package APK and checksum
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts
+          short_sha="${SOURCE_SHA:0:8}"
+          apk_name="yujian-debug-${BUILD_NUMBER}-${short_sha}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "ci-artifacts/$apk_name"
+          (cd ci-artifacts && sha256sum "$apk_name" > SHA256SUMS.txt)
+          printf 'commit=%s\nrun_number=%s\nvariant=debug\n' "$SOURCE_SHA" "$BUILD_NUMBER" > ci-artifacts/build-info.txt
+          printf '### APK ready\nDownload the **yujian-apk-%s** artifact below.\n' "$BUILD_NUMBER" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: yujian-apk-${{ github.run_number }}
+          path: ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-${{ github.run_number }}
+          path: android/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove optional signing key
+        if: always()
+        env:
+          KEYSTORE_B64: ${{ secrets.YUJIAN_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            rm -f "$HOME/.android/debug.keystore"
+          fi
