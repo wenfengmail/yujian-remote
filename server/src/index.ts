@@ -10,6 +10,7 @@ type RoomState = {
   iceCache?: Partial<Record<Role,{iceServers:unknown[];expires:number}>>;
   sockets?: Partial<Record<Role, string>>; disconnected?: Partial<Record<Role, number>>;
   webTickets?: Record<string,{role:Role;resume:boolean;expires:number}>;
+  pendingTrust?: boolean; pairingReady?: Partial<Record<Role,boolean>>;
 };
 type Attachment = { role: Role; socketId: string; window: number; count: number };
 const RECOVERY_MS = 90000;
@@ -196,19 +197,32 @@ export class RemoteRoom extends DurableObject<Env> {
     if (m.type === "accept" && a.role === "host" && s.phase === "pending") {
       s.phase = "active"; s.control = m.control === true && s.trustedControl!==false; s.expires = Date.now() + 1800000;
       s.sessionId = token(); s.revision = 0;
+      s.pendingTrust = m.trust === true && !s.trustDevice && s.trustedControl === undefined;
+      s.pairingReady = {};
       await this.ctx.storage.put("state", s); await this.schedule(s);
       this.send("host", this.snapshot(s,"accepted"));
       this.send("controller", this.snapshot(s,"accepted"));
-      if(m.trust===true && !s.trustDevice && s.trustedControl===undefined){
-        const id=token().slice(0,32);
-        const binding=await this.ctx.exports.TrustedDevice.getByName(id).create(s.control);
-        s.trustDevice=id;await this.ctx.storage.put("state",s);
-        this.send("host",{type:"bound-device",deviceId:id,credential:binding.hostKey,label:"我的平板"});
-        this.send("controller",{type:"bound-device",deviceId:id,credential:binding.controllerKey,label:"我的平板"});
-      }
       return;
     }
     if (s.phase !== "active") { ws.send(JSON.stringify({ type: "error", error: "会话未授权" })); return; }
+    if(m.type === "pairing-ready"){
+      if(!s.pendingTrust || m.revision !== (s.revision || 0) || !s.sockets?.host || !s.sockets?.controller)return;
+      s.pairingReady ||= {};s.pairingReady[a.role]=true;
+      await this.ctx.storage.put("state",s);
+      if(!s.pairingReady.host || !s.pairingReady.controller)return;
+      // Mint persistent trust only after both endpoints attest usable media/control.
+      // Re-read after cross-object I/O so a concurrent end cannot resurrect trust.
+      const id=token().slice(0,32);
+      const binding=await this.ctx.exports.TrustedDevice.getByName(id).create(s.control);
+      const current=await this.ctx.storage.get<RoomState>("state");
+      if(!current || current.phase!=="active" || current.sessionId!==s.sessionId || current.trustDevice || !current.pendingTrust){
+        await this.ctx.exports.TrustedDevice.getByName(id).fetch(new Request("https://internal/devices/"+id+"/revoke",{method:"POST",headers:{Authorization:"Bearer "+binding.hostKey}}));return;
+      }
+      current.trustDevice=id;current.pendingTrust=false;await this.ctx.storage.put("state",current);
+      this.send("host",{type:"bound-device",deviceId:id,credential:binding.hostKey});
+      this.send("controller",{type:"bound-device",deviceId:id,credential:binding.controllerKey});
+      return;
+    }
     const peer: Role = a.role === "host" ? "controller" : "host";
     if (!s.sockets?.[peer]) { ws.send(JSON.stringify(this.snapshot(s,"peer-paused"))); return; }
     if (m.revision !== (s.revision || 0)) return;
