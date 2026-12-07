@@ -10,7 +10,7 @@
 - `server/src/controller.html`：原生单文件浏览器控制端。
 - `server/src/index.ts`：Cloudflare 信令、可信绑定和会话生命周期。
 - `server/test/`：Workers 回归与网页原逻辑 I/O 适配测试。
-- `.github/workflows/build-apk.yml`：每次 push 自动构建 APK。
+- `.github/workflows/build-apk.yml`：每次 push 自动构建 APK 并更新测试版 Release。
 
 ## APK 自动构建与下载
 
@@ -20,6 +20,11 @@
 2. 安装 Android 36 / build-tools 35.0.0，执行 `assembleDebug lintDebug`。
 3. 成功后在本次运行的 Artifacts 下载 `yujian-apk-运行编号`，包含 APK、SHA256SUMS.txt 和 commit 信息，保存 14 天。
 4. Lint 报告另存 7 天。没有自动部署 Cloudflare，也不读取 TURN 密钥。
+5. 独立发布 job 更新固定 `latest-test` 标签的 **最新测试版** 预发布 Release，附上 APK、校验和及构建信息；下载入口始终是仓库 Releases 中的同一条测试版。
+
+发布只在成功构建之后进行。发布 job 使用仓库内置 GITHUB_TOKEN 的 contents:write，无需新增 PAT；构建 job 仍是只读。发布串行、按构建编号防旧任务覆盖新版本。先上传新附件，成功后才清理旧的自动生成附件；用户自行上传的其他文件不清理。上传失败保留此前发布的测试包。保留 `latest-test` 给自动发布，不手工推送该标签。
+
+这是可变的开发测试版本，不作为正式 Release，也没有配置正式版本标签发布。`latest-test` 标签随成功构建移动到对应提交，因此该标签的源码包也随之更新。若仓库启用不可变 Release 或标签保护导致更新失败，流程会报错，不绕过权限设置。
 
 Workflow 已配置不等于某次远端构建已成功；以 Actions 运行结果为准。参考 [GitHub Gradle CI 文档](https://docs.github.com/en/actions/tutorials/build-and-test-code/java-with-gradle)。
 

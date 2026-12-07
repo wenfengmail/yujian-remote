@@ -118,3 +118,35 @@ jobs:
           if [ -n "$KEYSTORE_B64" ]; then
             rm -f "$HOME/.android/debug.keystore"
           fi
+
+  publish:
+    name: Update latest test Release
+    needs: apk
+    # Tag pushes still build APK but must not re-trigger the rolling release tag.
+    if: github.ref != 'refs/tags/latest-test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: yujian-latest-test-release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout publication script
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download this run APK
+        uses: actions/download-artifact@v4
+        with:
+          name: yujian-apk-${{ github.run_number }}
+          path: release-artifacts
+      - name: Publish rolling test Release
+        uses: actions/github-script@v8
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+          BUILD_ATTEMPT: ${{ github.run_attempt }}
+        with:
+          script: |
+            const publish = require('./.github/scripts/publish-test-release.cjs');
+            await publish({github, context, core});
