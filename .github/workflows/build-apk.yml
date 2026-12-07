@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -33,8 +33,29 @@ jobs:
       - name: Ensure Android SDK packages
         run: |
           set -euo pipefail
-          test -n "${ANDROID_HOME:-}"
-          sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk_root" ] || [ ! -d "$sdk_root" ]; then
+            printf '%s\n' '::error::Android SDK root is missing on this runner'
+            exit 1
+          fi
+          sdkmanager_path=""
+          if [ -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager" ]; then
+            sdkmanager_path="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          else
+            for candidate in "$sdk_root"/cmdline-tools/*/bin/sdkmanager "$sdk_root/tools/bin/sdkmanager"; do
+              if [ -x "$candidate" ]; then
+                sdkmanager_path="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$sdkmanager_path" ]; then
+            printf '%s\n' '::error::Android command-line tools are missing under the SDK root'
+            exit 1
+          fi
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk_root" "$sdk_root" >> "$GITHUB_ENV"
+          printf '%s\n' "${sdkmanager_path%/sdkmanager}" "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          "$sdkmanager_path" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
 
       # Optional: configure this repository secret yourself to keep the same
       # debug signature across builds. Never commit a keystore to the repository.
