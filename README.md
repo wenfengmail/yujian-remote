@@ -1,43 +1,44 @@
-# 遇见 · 浏览器远控
+# 遇见 · 浏览器控制端 + 安卓被控端
 
-浏览器控制端 + Android 被控端。WebRTC 媒体与数据通道，Cloudflare Workers/Durable Objects 信令和 TURN 兜底。
+当前测试版0.8.0-dev / Android versionCode19 / Shizuku桥8。Web UI以最新V4.1画面优先原型为基线，旧控制页已替代。
 
-## 当前测试版：0.7.1-dev / versionCode18
+## V4.1 UI适配
 
-- Android仅提供本机访问、权限设置、配对码/二维码、可信待命和停止访问，控制设备只需浏览器。
-- 首次必须在被控端允许并选择信任，双端媒体/操作就绪后才生成绑定。新增持久回执、双端ACK及恢复补发；短暂无帧不会丢掉已完成首次就绪的合法回执。
-- Android重绑定切换待命身份；新旧信令/媒体通道回调隔离。
-- 旋转、息屏亮屏、采集重建及重连会失效旧帧和触控手势；等匹配宽高比的新帧与租约后恢复普通操作。
-- 采集异常明确结束本次会话；stop/join及资源释放移到串行后台线程，重建超时不复用未终止资源。
-- 自动直连+TURN兜底保持不变，保留强制中继，不新增仅直连档。
+- 浏览器设备首页、卡片、配对、设备/解锁/连接设置按原型样式接入真实逻辑，不包含演示设备或模拟数值。
+- 连接后等比画面占全部网页区域，允许黑边、不拉伸裁切、不预留顶部/底部/侧边栏；仅保留可拖动吸边入口。临时工具返回/主页/任务/全屏/适应/更多，操作后收起，不改变画面尺寸；浮层外点击只收起、不穿透。
+- 单指点击/长按/整段滑动操作远端；双指只缩放和平移本地画面，围绕双指中点，1–4倍且平移有限。第二指取消待发单指，全部抬起后才开始新手势。Ctrl滚轮本地缩放，Shift滚轮平移，普通滚轮远端滑动。坐标扣除黑边并逆映射本地缩放/偏移。
+- 横竖屏与viewport变化重新适应，不旋转远端设备。恢复/旋转/息屏失效旧帧和旧手势。当前输入桥未支持多点触控，所以按设计能力条件隐藏“远端双指”开关及标记，不照搬模拟协议。
+- 更多保留实际画质、解锁、诊断、连接设置、帮助、唤醒、刷新、设备列表和断开。系统Fullscreen API可用时进入真全屏；不支持时不冒称隐藏浏览器/系统界面。
+- 安卓原生View适配本机访问、状态卡、权限清单、8位配对码、内嵌首次请求、授权浏览器和设置；原型两条浏览器为示例，实际仅一个绑定，不伪造品牌、记录或多绑定。
 
-## 使用与边界
+## 验证边界
 
-1. 被控端首次配置官方Shizuku、操作权限和通知；首次及重启后需重新启动Shizuku。不承诺任意Android零配置无人值守。
-2. 浏览器打开 https://remote.wanwan.ccwu.cc/control ，输入被控端8位配对码。第一次被控端允许并勾选信任，实际连接成功后保存设备。
-3. 以后从设备卡片连接；设备设置可主动配置4–16位数字PIN并选择连接后解锁。每次主动操作最多提交一次，恢复/刷新不重放。
-4. 密码及凭证由当前浏览器不可导出CryptoKey和AES-GCM加密保存。服务器不存PIN，不在URL或日志传输PIN。这不能防同源恶意脚本、恶意扩展或他人使用已解锁浏览器。清网站数据会丢本地配置。
-5. 单会话30分钟，恢复90秒；可见前台待命及停止入口，受系统保护的密码页面可能黑屏。不绕过系统安全验证，不开放公网ADB或任意远程shell。
-6. 旧无效设备卡不能只凭同名判断；请单卡移除，不清全部数据。APK签名不同不要卸载绕过，以免丢绑定。
+本地Android assembleDebug/lintDebug、Workers typecheck通过，仍有依赖与过时API警告。13项Workers及10组网页原逻辑/手势适配器测试通过，包括既有绑定ACK补发、PIN防重放、恢复和新增本地缩放/坐标/全部抬起/工具隔离。
 
-## 本轮验证
+实际浏览器检查首页、配对弹窗、隔离无设备视频夹具的全画面/贴边工具/更多弹窗。夹具不是真机远控。未完成原生App截图、移动端真实双指/横竖屏、系统全屏弹窗和新版锁屏/延迟回归，不声称像素级和全部真机验收完成。网页/后端单独部署0.8.0；源码push不自动部署Cloudflare。
 
-本地Android assembleDebug/lintDebug、Workers typecheck通过，仍有依赖与过时API警告。13项Workers回归及9组Node网页逻辑适配器验证通过，包括绑定ACK补发、旧回调隔离、正确新帧门禁、PIN防重放和断开重连。不是DOM/IndexedDB/WebRTC真机验收；未完成新版真机锁屏、待命身份切换、MediaCodec故障、画质与跨网回归。网页/后端已单独部署0.7.1。
+## 使用
 
-采集仍是scrcpy H264→App本地解码→WebRTC再编码，未重构原生已编码帧桥。未实现浏览器实时down/move/up手势，仍抬起后发送整段。RTT/缓冲/解码统计不是端到端画面延迟，不声称实测降幅。
+被控端安装遇见，首次配置官方Shizuku、无障碍操作权限及通知。首次及重启后仍需启动Shizuku，不承诺任意安卓零配置无人值守。
 
-## 构建与测试
+控制端使用新版Chrome/Edge访问 https://remote.wanwan.ccwu.cc/control ，输入被控端8位配对码；被控端首次允许并勾信任，两端真实媒体/操作就绪后才建立持久绑定，确认回执可重发恢复。以后从设备卡一键连接。App当前只保存一个可信绑定，重新绑定替换本机关联。
 
-Android：JDK17、Gradle Wrapper8.11.1、compile/target36、build-tools35.0.0。在android目录配置本机SDK后执行 ./gradlew assembleDebug lintDebug。
+设备设置可主动配置4–16位数字PIN并选择连接后解锁。当前浏览器AES-GCM/不可导出CryptoKey本地加密，服务器不存PIN；每次用户主动连接最多提交一次，恢复/刷新不重放，未知结果只查询。加密不能抵御同源恶意脚本、恶意扩展或他人使用已解锁浏览器。清网站数据会丢本地绑定及密码。
 
-后端：在server目录安装项目依赖；npm run typecheck、npm test -- --run、npm run test:browser-logic。使用既有cloudflare.config.ts和cf，不新增Wrangler配置。私有配置和TURN密钥不入库。
+单会话30分钟、恢复90秒；可见前台待命及停止入口，不开放公网ADB/任意远程shell，不绕过系统安全验证或受保护窗口。自动直连+TURN兜底及强制中继保持，未新增只允许直连档。
 
-## GitHub Actions与最新测试版
+## 延迟边界
 
-每次push自动构建APK并保留Actions Artifacts；成功后更新固定 latest-test 预发布Release，附APK、SHA256和构建信息。先上传新资产后清理旧自动资产，失败保留此前包。Release不是正式稳定版。源码push不会自动部署Cloudflare。
+仍是scrcpy H264→App本地解码→WebRTC再编码，未重构原生已编码帧桥；手势仍抬起后发送整段，未实现网络实时down/move/up。RTT/缓冲/解码统计不是端到端投屏延迟，无真实降幅结论。
 
-默认CI临时debug签名可能无法覆盖另一CI或本机安装。管理员可自行配置YUJIAN_DEBUG_KEYSTORE_B64仓库Secret以稳定debug签名；本任务不上传本机签名私钥、不卸载或清数据。
+## 构建与发布
+
+Android使用JDK17、Gradle Wrapper8.11.1、compile/target36、build-tools35.0.0。在android目录配置本机SDK后执行 ./gradlew assembleDebug lintDebug。
+
+server目录：npm run typecheck、npm test -- --run、npm run test:browser-logic。保持既有cloudflare.config.ts和cf，不新增Wrangler配置；私有配置/TURN密钥不入库。
+
+每push自动打APK，成功后更新固定latest-test预发布Release，附APK、SHA256和构建信息。先上传新附件后清理旧自动资产，失败保留此前包。默认CI临时debug签名可能不能覆盖另一CI/本机安装，管理员可自行配置YUJIAN_DEBUG_KEYSTORE_B64 Secret以稳定签名；不上传本机私钥，不通过卸载清数据处理签名冲突。
 
 ## 第三方
 
-固定官方scrcpy3.3.4组件与Apache-2.0许可保存在android/app/src/main/assets。Shizuku、WebRTC、OkHttp及ZXing按其各自许可使用。没有复制RustDesk的AGPL源码。
+固定scrcpy3.3.4组件及Apache-2.0许可在android/app/src/main/assets。Shizuku、WebRTC、OkHttp、ZXing按各自许可使用。没有复制RustDesk AGPL源码。
