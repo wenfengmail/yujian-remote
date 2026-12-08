@@ -11,6 +11,7 @@ type RoomState = {
   sockets?: Partial<Record<Role, string>>; disconnected?: Partial<Record<Role, number>>;
   webTickets?: Record<string,{role:Role;resume:boolean;expires:number}>;
   pendingTrust?: boolean; pairingReady?: Partial<Record<Role,boolean>>;
+  binding?: {deviceId:string;sessionId:string;hostKey:string;controllerKey:string;acked:Partial<Record<Role,boolean>>};
 };
 type Attachment = { role: Role; socketId: string; window: number; count: number };
 const RECOVERY_MS = 90000;
@@ -68,6 +69,10 @@ export class RemoteRoom extends DurableObject<Env> {
   private send(role: Role, body: unknown) {
     for (const ws of this.ctx.getWebSockets(role)) { try { ws.send(JSON.stringify(body)); } catch {} }
   }
+  private replayBinding(s:RoomState,role:Role) {
+    const b=s.binding;if(!b||b.acked[role]||s.phase!=="active"||b.sessionId!==s.sessionId)return;
+    this.send(role,{type:"bound-device",deviceId:b.deviceId,sessionId:b.sessionId,credential:role==="host"?b.hostKey:b.controllerKey});
+  }
   private snapshot(s: RoomState, type: string) {
     return { type, phase: s.phase, control: s.control, expires: s.expires,
       sessionId: s.sessionId, revision: s.revision || 0, serverTime: Date.now(),
@@ -89,7 +94,7 @@ export class RemoteRoom extends DurableObject<Env> {
   }
   private async finish(reason: string) {
     const s = await this.ctx.storage.get<RoomState>("state");
-    if (s) { s.phase = "ended"; s.hostToken = ""; s.controllerToken = undefined; await this.ctx.storage.put("state", s); }
+    if (s) { s.phase = "ended"; s.hostToken = ""; s.controllerToken = undefined; delete s.binding; await this.ctx.storage.put("state", s); }
     for (const ws of this.ctx.getWebSockets()) {
       try { ws.send(JSON.stringify({ type: "ended", reason })); ws.close(1000, "session ended"); } catch {}
     }
@@ -162,7 +167,7 @@ export class RemoteRoom extends DurableObject<Env> {
       if (previous.length && (!resuming || s.phase !== "active")) return json({ error: "该端已连接" }, 409);
       const socketId = token(); s.sockets ||= {}; s.disconnected ||= {};
       s.sockets[role] = socketId; delete s.disconnected[role];
-      if (resuming && s.phase === "active") s.revision = (s.revision || 0) + 1;
+      if (resuming && s.phase === "active") {s.revision = (s.revision || 0) + 1; s.pairingReady={};}
       await this.ctx.storage.put("state", s); await this.schedule(s);
       for (const old of previous) { try { old.close(1000,"replaced"); } catch {} }
       const pair = new WebSocketPair(); const client = pair[0], server = pair[1];
@@ -172,6 +177,7 @@ export class RemoteRoom extends DurableObject<Env> {
       if (role === "host" && s.phase === "pending") this.send("host", { type: s.trustedControl!==undefined?"trusted-request":"request", label: s.label, control:s.trustedControl });
       if (s.phase === "active") {
         this.send(role, this.snapshot(s,"accepted"));
+        this.replayBinding(s,role);
         if (s.sockets.host && s.sockets.controller) {
           this.send("host", this.snapshot(s,"peer-resumed")); this.send("controller",this.snapshot(s,"peer-resumed"));
         }
@@ -186,12 +192,12 @@ export class RemoteRoom extends DurableObject<Env> {
     if (Date.now() - a.window > 10000) { a.window = Date.now(); a.count = 0; }
     if (++a.count > 250) { await this.finish("信令发送过快"); return; }
     ws.serializeAttachment(a);
-    let m: { type?: string; on?:boolean; stateSeq?:number; revision?: number; trust?: boolean; control?: boolean; sdp?: string; sdpMid?: string; sdpMLineIndex?: number; candidate?: string };
+    let m: { type?: string; deviceId?:string; sessionId?:string; on?:boolean; stateSeq?:number; revision?: number; trust?: boolean; control?: boolean; sdp?: string; sdpMid?: string; sdpMLineIndex?: number; candidate?: string };
     try { m = JSON.parse(message); } catch { ws.send(JSON.stringify({ type: "error", error: "消息格式错误" })); return; }
     const s = await this.ctx.storage.get<RoomState>("state");
     if (!s || s.phase === "ended" || s.expires < Date.now()) { await this.finish("会话已过期"); return; }
     if (s.sockets?.[a.role] !== a.socketId) return;
-    if (m.type === "ping") { ws.send(JSON.stringify(this.snapshot(s,"pong"))); return; }
+    if (m.type === "ping") { ws.send(JSON.stringify(this.snapshot(s,"pong"))); this.replayBinding(s,a.role); return; }
     if (m.type === "end") { await this.finish("用户结束会话"); return; }
     if (m.type === "reject" && a.role === "host") { await this.finish("被控端拒绝连接"); return; }
     if (m.type === "accept" && a.role === "host" && s.phase === "pending") {
@@ -205,7 +211,13 @@ export class RemoteRoom extends DurableObject<Env> {
       return;
     }
     if (s.phase !== "active") { ws.send(JSON.stringify({ type: "error", error: "会话未授权" })); return; }
+    if(m.type === "binding-ack"){
+      const b=s.binding;if(!b||m.deviceId!==b.deviceId||m.sessionId!==b.sessionId)return;
+      b.acked[a.role]=true;if(b.acked.host&&b.acked.controller)delete s.binding;
+      await this.ctx.storage.put("state",s);return;
+    }
     if(m.type === "pairing-ready"){
+      if(s.binding){this.replayBinding(s,a.role);return;}
       if(!s.pendingTrust || m.revision !== (s.revision || 0) || !s.sockets?.host || !s.sockets?.controller)return;
       s.pairingReady ||= {};s.pairingReady[a.role]=true;
       await this.ctx.storage.put("state",s);
@@ -215,12 +227,13 @@ export class RemoteRoom extends DurableObject<Env> {
       const id=token().slice(0,32);
       const binding=await this.ctx.exports.TrustedDevice.getByName(id).create(s.control);
       const current=await this.ctx.storage.get<RoomState>("state");
-      if(!current || current.phase!=="active" || current.sessionId!==s.sessionId || current.trustDevice || !current.pendingTrust){
+      if(!current || current.phase!=="active" || current.sessionId!==s.sessionId || current.revision!==s.revision || current.sockets?.host!==s.sockets?.host || current.sockets?.controller!==s.sockets?.controller || current.trustDevice || !current.pendingTrust){
         await this.ctx.exports.TrustedDevice.getByName(id).fetch(new Request("https://internal/devices/"+id+"/revoke",{method:"POST",headers:{Authorization:"Bearer "+binding.hostKey}}));return;
       }
-      current.trustDevice=id;current.pendingTrust=false;await this.ctx.storage.put("state",current);
-      this.send("host",{type:"bound-device",deviceId:id,credential:binding.hostKey});
-      this.send("controller",{type:"bound-device",deviceId:id,credential:binding.controllerKey});
+      current.trustDevice=id;current.pendingTrust=false;
+      current.binding={deviceId:id,sessionId:current.sessionId!,hostKey:binding.hostKey,controllerKey:binding.controllerKey,acked:{}};
+      await this.ctx.storage.put("state",current);
+      this.replayBinding(current,"host");this.replayBinding(current,"controller");
       return;
     }
     const peer: Role = a.role === "host" ? "controller" : "host";
