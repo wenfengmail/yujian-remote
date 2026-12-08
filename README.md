@@ -1,70 +1,43 @@
-# 遇见 · Yujian Remote
+# 遇见 · 浏览器远控
 
-浏览器控制端 + Android 被控端的远程控制开发项目。WebRTC 视频和受授权 DataChannel 操作，Cloudflare Workers / Durable Objects 信令与 TURN 兜底，免 Root。
+浏览器控制端 + Android 被控端。WebRTC 媒体与数据通道，Cloudflare Workers/Durable Objects 信令和 TURN 兜底。
 
-当前：**0.7.0-dev / Android versionCode 17 / Shizuku桥8**，待验证开发版，不是稳定发布版。
+## 当前测试版：0.7.1-dev / versionCode18
 
-## 0.7.0 变更
+- Android仅提供本机访问、权限设置、配对码/二维码、可信待命和停止访问，控制设备只需浏览器。
+- 首次必须在被控端允许并选择信任，双端媒体/操作就绪后才生成绑定。新增持久回执、双端ACK及恢复补发；短暂无帧不会丢掉已完成首次就绪的合法回执。
+- Android重绑定切换待命身份；新旧信令/媒体通道回调隔离。
+- 旋转、息屏亮屏、采集重建及重连会失效旧帧和触控手势；等匹配宽高比的新帧与租约后恢复普通操作。
+- 采集异常明确结束本次会话；stop/join及资源释放移到串行后台线程，重建超时不复用未终止资源。
+- 自动直连+TURN兜底保持不变，保留强制中继，不新增仅直连档。
 
-- Android 仅作被控端：界面为“本机访问 / 设置”；移除原生控制设备列表、扫码控制、密码发送、控制端前台服务和扫码相机依赖。保留本机采集、授权、待命、配对码分享及二维码生成。
-- 首次配对不能只收到授权就创建持久设备：手机采集/数据通道就绪、浏览器收到实际帧和有效操作租约后，双方发送 pairing-ready，云端才签发可信设备；拒绝、权限未完成、媒体失败不提前生成设备卡片。
-- 已有有效 host 绑定与浏览器加密密码配置保留。不按设备名自动删除旧失败卡片：旧版记录无法仅凭同名安全识别；在那张无效卡片设置中“移除本地设备”即可，不要清空整个网站数据。
-- 浏览器默认允许直连和中继，保留“强制中继”诊断选项。已有安卓强制中继设置保留；若要测试直连，关闭被控端高级连接设置中的强制中继。ICE all 不保证一定直连，选路结果以统计为准。
-- 采集画质联动：省流最长边720/20fps/0.9Mbps，均衡960/30fps/1.6Mbps，高清1600/30fps/4Mbps；WebRTC 编码档位同步，切换时短暂重启采集并更新几何租约。
-- 本地 H264 解码仅在支持时开启低延迟模式；积压的已解码输出帧丢弃，仅渲染最新可用帧，不随意丢 H264 依赖帧。
-- Shizuku 常驻输入注入代替每次点击/滑动/唤醒启动 input 进程。手势仍在浏览器抬起后发整段，不宣称已实现实时触摸 down/move/up 传输。
-- 浏览器显示选路、RTT、接收播放缓冲和浏览器解码平均耗时。这些不是端到端画面延迟，也不含全部手机双重编解码耗时。
+## 使用与边界
 
-采集链仍是 scrcpy H264 → 本地解码纹理 → WebRTC 再编码 → 浏览器解码。原生已编码帧桥接没有实施，不以参数优化冒充彻底消除双编解码。
+1. 被控端首次配置官方Shizuku、操作权限和通知；首次及重启后需重新启动Shizuku。不承诺任意Android零配置无人值守。
+2. 浏览器打开 https://remote.wanwan.ccwu.cc/control ，输入被控端8位配对码。第一次被控端允许并勾选信任，实际连接成功后保存设备。
+3. 以后从设备卡片连接；设备设置可主动配置4–16位数字PIN并选择连接后解锁。每次主动操作最多提交一次，恢复/刷新不重放。
+4. 密码及凭证由当前浏览器不可导出CryptoKey和AES-GCM加密保存。服务器不存PIN，不在URL或日志传输PIN。这不能防同源恶意脚本、恶意扩展或他人使用已解锁浏览器。清网站数据会丢本地配置。
+5. 单会话30分钟，恢复90秒；可见前台待命及停止入口，受系统保护的密码页面可能黑屏。不绕过系统安全验证，不开放公网ADB或任意远程shell。
+6. 旧无效设备卡不能只凭同名判断；请单卡移除，不清全部数据。APK签名不同不要卸载绕过，以免丢绑定。
 
-## 验证边界
+## 本轮验证
 
-本地 Android assembleDebug/lintDebug、Workers typecheck、12项Workers回归与网页原逻辑Node I/O适配测试通过；仍有非阻断编译警告。新增测试覆盖未双端ready不签绑定、单端ready后结束不签绑定、网页拒绝提前bound消息、有效绑定不重复卡片。
+本地Android assembleDebug/lintDebug、Workers typecheck通过，仍有依赖与过时API警告。13项Workers回归及9组Node网页逻辑适配器验证通过，包括绑定ACK补发、旧回调隔离、正确新帧门禁、PIN防重放和断开重连。不是DOM/IndexedDB/WebRTC真机验收；未完成新版真机锁屏、待命身份切换、MediaCodec故障、画质与跨网回归。网页/后端已单独部署0.7.1。
 
-未完成新版本真机首次权限拒绝/成功绑定、一键锁屏、注入兼容、画质切换和延迟前后对比。Node适配不等于实际DOM/IndexedDB；云端编译成功不等于产品验收。不得用打包成功宣称延迟降低到具体数值。
+采集仍是scrcpy H264→App本地解码→WebRTC再编码，未重构原生已编码帧桥。未实现浏览器实时down/move/up手势，仍抬起后发送整段。RTT/缓冲/解码统计不是端到端画面延迟，不声称实测降幅。
 
-新首次绑定需0.7.0被控APK配合新网页；旧APK不会发送pairing-ready，不能建立新持久绑定。已有可信设备仍可连接。不要卸载/清数据作为升级策略。
+## 构建与测试
 
-## 自动打包与最新测试版
+Android：JDK17、Gradle Wrapper8.11.1、compile/target36、build-tools35.0.0。在android目录配置本机SDK后执行 ./gradlew assembleDebug lintDebug。
 
-每次 push（不限分支，无路径过滤）或手动运行 Build Android APK：
+后端：在server目录安装项目依赖；npm run typecheck、npm test -- --run、npm run test:browser-logic。使用既有cloudflare.config.ts和cf，不新增Wrangler配置。私有配置和TURN密钥不入库。
 
-1. Ubuntu24.04 + Java17 + Gradle Wrapper8.11.1，显式定位SDK工具，Android36/build-tools35.0.0。
-2. assembleDebug 与 lintDebug，上传 APK、SHA256SUMS 和 commit 信息到本次 Actions Artifacts（14天），lint报告7天。
-3. 成功后更新固定 latest-test 预发布 Release **最新测试版**，附APK、校验和与构建信息。
+## GitHub Actions与最新测试版
 
-发布串行化、旧构建不能回退新发布；新附件成功上传后只清理旧自动生成附件，保留用户文件。失败不替换上次成功包。构建job只读，独立publish使用仓库内置GITHUB_TOKEN contents:write，无需PAT。不配置Cloudflare自动部署。
+每次push自动构建APK并保留Actions Artifacts；成功后更新固定 latest-test 预发布Release，附APK、SHA256和构建信息。先上传新资产后清理旧自动资产，失败保留此前包。Release不是正式稳定版。源码push不会自动部署Cloudflare。
 
-**签名**：未配置固定签名时，临时runner debug密钥可能与旧CI或本机包不同，不能保证覆盖安装。管理员可自行设置YUJIAN_DEBUG_KEYSTORE_B64 Secret（标准Android debug.keystore Base64）；本任务不上传签名私钥。不要因签名不匹配而卸载清除绑定。正式release签名另行管理，版本code正常递增。
+默认CI临时debug签名可能无法覆盖另一CI或本机安装。管理员可自行配置YUJIAN_DEBUG_KEYSTORE_B64仓库Secret以稳定debug签名；本任务不上传本机签名私钥、不卸载或清数据。
 
-## 使用
+## 第三方
 
-安卓被控端首次安装需由设备所有者配置官方Shizuku、操作授权、通知并检测画面；重启后按官方方式重新激活。首次浏览器配对明确勾选信任，实际连接成功后才保存设备。可见前台待命及停止入口保留。
-
-密码由控制浏览器设备设置主动配置，本地AES-GCM加密；服务器不存PIN。受授权DataChannel走正常系统验证，结果未知只查询，不自动重放；保护窗口可能黑屏。不开放公网ADB、不执行任意远程shell、不关闭安全锁/SELinux。
-
-## 本地构建
-
-Android 安装Java17与SDK，配置本机 android/local.properties，在android目录执行：
-
-```sh
-chmod +x gradlew
-./gradlew assembleDebug lintDebug
-```
-
-server目录：
-
-```sh
-npm ci
-npm run typecheck
-npm test -- --run
-npm run test:browser-logic
-```
-
-自行部署使用自己的Cloudflare账号、域名及TURN secrets，保留本工程cf配置。测试服务无公共SLA。
-
-## 第三方与隐私
-
-内置官方scrcpy3.3.4 server和Apache2许可，见assets/scrcpy-LICENSE.txt；其他依赖见构建文件。仅参考RustDesk生命周期设计原则，未复制AGPL代码。
-
-源码不含SDK本机路径、OAuth、TURN长期密钥、真实PIN、私有绑定凭证、设备截图日志或签名私钥。浏览器本地加密不能防同源XSS、恶意扩展或他人使用已解锁浏览器。
+固定官方scrcpy3.3.4组件与Apache-2.0许可保存在android/app/src/main/assets。Shizuku、WebRTC、OkHttp及ZXing按其各自许可使用。没有复制RustDesk的AGPL源码。
