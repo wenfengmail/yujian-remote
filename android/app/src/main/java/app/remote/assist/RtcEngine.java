@@ -132,7 +132,7 @@ final class RtcEngine {
             if(closed)return;
             if(session.host)publishScreenState();
             if(session.host&&session.trustRequested&&connected&&channel!=null&&channel.state()==DataChannel.State.OPEN&&capturedFrames>0&&HostReadiness.operation(session.context)&&HostReadiness.notifications(session.context))session.send(Session.object("type","pairing-ready"));
-            if(session.host && connected && session.canOperate() && !inputPaused){
+            if(session.host && connected && session.canOperate() && !inputPaused && !captureRestarting && !geometry.isEmpty()){
                 // Host monotonic lease prevents delayed buffered inputs after a network stall.
                 lease=UUID.randomUUID().toString();leaseIssued=android.os.SystemClock.elapsedRealtime();
                 validLeases.entrySet().removeIf(e -> leaseIssued-e.getValue()>2500);
@@ -186,7 +186,7 @@ final class RtcEngine {
             public void onIceCandidatesRemoved(IceCandidate[] c) {}
             public void onAddStream(MediaStream m) {}
             public void onRemoveStream(MediaStream m) {}
-            public void onDataChannel(DataChannel c) { attachChannel(c); }
+            public void onDataChannel(DataChannel c) { handler.post(()->{if(!closed)attachChannel(c);else {c.close();c.dispose();}}); }
             public void onRenegotiationNeeded() {}
             public void onAddTrack(RtpReceiver r, MediaStream[] streams) {
                 // Host never receives or renders a remote video track.
@@ -200,13 +200,36 @@ final class RtcEngine {
         if(session.host){refreshCapture();return;}
         sendData(Session.object("type","capture-refresh","session",session.sessionId,"revision",session.revision));
     }
+    private final java.util.concurrent.ExecutorService captureWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean captureRestarting;
+    private long captureRevision;
+    private void captureFailed(ActivatedCapturer failed){
+        if(closed||session.rtc!=this||capturer!=failed)return;
+        pauseInput();sendData(Session.object("type","capture-state","state","failed","session",session.sessionId,"revision",session.revision));
+        session.stop("屏幕采集失败，本次会话已结束；请检查激活状态后重连",true);
+    }
+    private void restartCapture(){
+        if(closed||captureRestarting||!(capturer instanceof ActivatedCapturer))return;
+        captureRestarting=true;final long serial=++captureRevision;final ActivatedCapturer old=(ActivatedCapturer)capturer;
+        pauseInput();old.requestStop();sendData(Session.object("type","capture-state","state","restarting","session",session.sessionId,"revision",session.revision));
+        session.status("正在重建屏幕采集，操作暂时暂停…");
+        handler.postDelayed(()->{if(!closed&&captureRestarting&&captureRevision==serial)session.stop("采集停止超时，本次会话已结束",true);},6000);
+        captureWorker.execute(()->{
+            boolean ok=true;try{old.stopCapture();old.dispose();}catch(Exception e){ok=false;}
+            final boolean stopped=ok;handler.post(()->{
+                if(closed||session.rtc!=this||capturer!=old||captureRevision!=serial)return;
+                captureRestarting=false;if(!stopped){captureFailed(old);return;}
+                capturedFrames=0;geometry="";validLeases.clear();
+                capturer=new ActivatedCapturer(session,this::captureFailed);capturer.initialize(helper,session.context,captureObserver);
+                try{capturer.startCapture(captureWidth,captureHeight,30);}catch(Exception e){captureFailed((ActivatedCapturer)capturer);}
+            });
+        });
+    }
     private void refreshCapture(){
         if(closed||!session.host||!session.canOperate()||!(capturer instanceof ActivatedCapturer)||hostPinBusy)return;
         long now=android.os.SystemClock.elapsedRealtime();if(now-lastRefresh<4000||refreshAttempts>=2)return;
         lastRefresh=now;refreshAttempts++;Log.i("RemoteAssist","refresh local capture attempt="+refreshAttempts);
-        try{capturer.stopCapture();}catch(InterruptedException e){Thread.currentThread().interrupt();return;}capturer.dispose();capturer=new ActivatedCapturer(session);
-        capturer.initialize(helper,session.context,captureObserver);
-        try{capturer.startCapture(captureWidth,captureHeight,30);}catch(Exception ignored){}
+        restartCapture();
     }
     private String readiness(){
         if(session.host)return capturer instanceof ActivatedCapturer&&!((ActivatedCapturer)capturer).hasTexture()?"等待采集首帧":"采集运行";
@@ -224,7 +247,7 @@ final class RtcEngine {
     }
     private void scheduleQualityRestart(){
         if(closed||qualityRestartScheduled)return;qualityRestartScheduled=true;
-        handler.postDelayed(()->{qualityRestartScheduled=false;if(closed||!session.canOperate())return;if(hostPinBusy){scheduleQualityRestart();return;}pauseInput();try{capturer.stopCapture();}catch(InterruptedException e){Thread.currentThread().interrupt();return;}capturer.dispose();capturer=new ActivatedCapturer(session);capturedFrames=0;geometry="";capturer.initialize(helper,session.context,captureObserver);capturer.startCapture(captureWidth,captureHeight,30);resumeInput();},150);
+        handler.postDelayed(()->{qualityRestartScheduled=false;if(closed||!session.canOperate())return;if(hostPinBusy||captureRestarting){scheduleQualityRestart();return;}restartCapture();},150);
     }
     private void applyQuality(){
         if(videoSender==null)return;
@@ -236,7 +259,7 @@ final class RtcEngine {
         sendData(Session.object("type","quality-applied","value",quality,"ok",ok));
     }
     void pauseInput(){cancelUnlock=true;if(session.host)try{if(ShizukuBridge.agent!=null)ShizukuBridge.agent.cancelSecureInput();}catch(Exception ignored){}inputPaused=true;inputEpoch++;lease="";lastLease=0;inputSent.clear();validLeases.clear();}
-    void resumeInput(){inputPaused=false;}
+    void resumeInput(){if(!captureRestarting&&!geometry.isEmpty())inputPaused=false;}
     void requestRecovery(){
         if(closed||!session.signalOnline||!session.peerOnline)return;
         if(!session.host){long now=android.os.SystemClock.elapsedRealtime();if(now-lastRestart<4000)return;lastRestart=now;session.send(Session.object("type","restart"));return;}
@@ -262,7 +285,7 @@ final class RtcEngine {
     void startCapture(Intent data) {
         source = factory.createVideoSource(true);
         helper = SurfaceTextureHelper.create("RemoteCapture", egl.getEglBaseContext());
-        capturer = data==null ? new ActivatedCapturer(session) : new ScreenCapturerAndroid(data, new MediaProjection.Callback() {
+        capturer = data==null ? new ActivatedCapturer(session,this::captureFailed) : new ScreenCapturerAndroid(data, new MediaProjection.Callback() {
             public void onStop() { if (!closed) session.stop("系统已停止屏幕共享", true); }
             @Override public void onCapturedContentResize(int width, int height) {
                 handler.post(() -> resizeCapture(width,height));
@@ -273,11 +296,11 @@ final class RtcEngine {
             public void onCapturerStarted(boolean ok) { delegate.onCapturerStarted(ok); }
             public void onCapturerStopped() { delegate.onCapturerStopped(); }
             public void onFrameCaptured(VideoFrame frame) {
-                capturedFrames++;
-                int w = frame.getRotatedWidth(), h = frame.getRotatedHeight();
+                if(closed)return;
+                capturedFrames++;                int w = frame.getRotatedWidth(), h = frame.getRotatedHeight();
                 if (w != captureWidth || h != captureHeight || geometry.isEmpty()) {
                     captureWidth = w; captureHeight = h; geometry = UUID.randomUUID().toString();
-                    handler.post(() -> {sendGeometry();applyQuality();});
+                    handler.post(() -> {if(closed)return;validLeases.clear();lease="";sendGeometry();applyQuality();if(!captureRestarting&&session.canOperate())resumeInput();});
                 }
                 delegate.onFrameCaptured(frame);
             }
@@ -301,17 +324,20 @@ final class RtcEngine {
         }
     }
     private void sendGeometry() {
-        sendData(Session.object("type", "geometry", "width", captureWidth, "height", captureHeight, "geometry", geometry));
+        sendData(Session.object("type", "geometry", "width", captureWidth, "height", captureHeight, "geometry", geometry,"revision",session.revision));
     }
     private void attachChannel(DataChannel c) {
-        channel = c; c.registerObserver(new DataChannel.Observer() {
+        if(closed||channel==c)return;
+        DataChannel old=channel;channel=c;if(old!=null){old.unregisterObserver();old.close();old.dispose();}
+        c.registerObserver(new DataChannel.Observer() {
             public void onBufferedAmountChange(long n) {}
-            public void onStateChange() { handler.post(() -> {if(c.state()==DataChannel.State.OPEN){if(session.host)sendGeometry();else setQuality(quality);}}); }
+            public void onStateChange() { handler.post(() -> {if(closed||channel!=c)return;if(c.state()==DataChannel.State.OPEN){if(session.host)sendGeometry();else setQuality(quality);}}); }
             public void onMessage(DataChannel.Buffer b) {
                 if(b.binary || b.data.remaining()>8192)return;
                 byte[] bytes = new byte[b.data.remaining()]; b.data.get(bytes);
                 handler.post(() -> {
                 try {
+                    if(closed||channel!=c)return;
                     JSONObject m = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
                     if(session.host && m.optString("type").equals("prepare-unlock")){
                         if(!secureAllowed(m)||hostPinBusy)return;long seq=m.optLong("seq");
@@ -332,7 +358,7 @@ final class RtcEngine {
                         long seq = m.optLong("seq"); if (seq <= sequence) return; sequence = seq;
                         long epoch=inputEpoch;
                         handler.post(() -> {
-                            if (epoch!=inputEpoch || closed || !connected || inputPaused || !session.canOperate() || !session.allowControl) return;
+                            if (epoch!=inputEpoch || closed || !connected || inputPaused || !session.canOperate() || !session.allowControl || !geometry.equals(m.optString("geometry"))) return;
                             if(hostPinBusy)return;
                             if(m.optString("action").equals("dismiss-no-password")){dismissNoPassword();return;}
                             if(m.optString("action").equals("wake")){
@@ -346,10 +372,10 @@ final class RtcEngine {
                                 }
                                 if(action.equals("tap")||action.equals("swipe")||action.equals("long")){
                                     android.graphics.Point size=new android.graphics.Point();((android.view.WindowManager)session.context.getSystemService(android.content.Context.WINDOW_SERVICE)).getDefaultDisplay().getRealSize(size);
-                                    double x=m.optDouble("x",-1),y=m.optDouble("y",-1),ex=m.optDouble("endX",-1),ey=m.optDouble("endY",-1);if(x<0||x>1||y<0||y>1||ex<0||ex>1||ey<0||ey>1)return;
+                                    double x=m.optDouble("x",-1),y=m.optDouble("y",-1),ex=m.optDouble("endX",-1),ey=m.optDouble("endY",-1);if(!Double.isFinite(x)||!Double.isFinite(y)||!Double.isFinite(ex)||!Double.isFinite(ey)||x<0||x>1||y<0||y>1||ex<0||ex>1||ey<0||ey>1||(size.x>size.y)!=(captureWidth>captureHeight))return;
                                     int sx=(int)(x*(size.x-1)),sy=(int)(y*(size.y-1)),tx=action.equals("long")?sx:(int)(ex*(size.x-1)),ty=action.equals("long")?sy:(int)(ey*(size.y-1));
                                     int duration=action.equals("tap")?0:(int)Math.max(action.equals("long")?600:100,Math.min(1500,m.optLong("duration",300)));
-                                    secureInputWorker.execute(()->{boolean ok=false;try{if(epoch==inputEpoch&&!closed&&android.os.SystemClock.elapsedRealtime()-issued<=2500&&session.canOperate())ok=ShizukuBridge.agent.gesture(sx,sy,tx,ty,duration);}catch(Exception ignored){}boolean success=ok;handler.post(()->{Log.i("RemoteAssist","input result="+action+":"+success);sendData(Session.object("type","result","seq",seq,"ok",success));});});return;
+                                    secureInputWorker.execute(()->{boolean ok=false;try{if(epoch==inputEpoch&&!closed&&!inputPaused&&geometry.equals(m.optString("geometry"))&&android.os.SystemClock.elapsedRealtime()-issued<=2500&&session.canOperate())ok=ShizukuBridge.agent.gesture(sx,sy,tx,ty,duration);}catch(Exception ignored){}boolean success=ok;handler.post(()->{Log.i("RemoteAssist","input result="+action+":"+success);sendData(Session.object("type","result","seq",seq,"ok",success));});});return;
                                 }
                             }
                             ControlAccessibilityService svc = ControlAccessibilityService.current;
@@ -445,12 +471,16 @@ final class RtcEngine {
         public void onSetFailure(String error) { Log.e("RemoteAssist", error); session.stop("视频参数设置失败", true); }
     }
     void close() {
-        if (closed) return;pauseInput(); closed = true;cancelUnlock=true;secureInputWorker.shutdownNow(); handler.removeCallbacksAndMessages(null);
-        if (capturer != null) { try { capturer.stopCapture(); capturer.dispose(); } catch (Exception ignored) {} }
-        if (channel != null) { channel.unregisterObserver(); channel.close(); channel.dispose(); }
-        
-        pc.close(); pc.dispose();
-        if (localTrack != null) localTrack.dispose(); if (source != null) source.dispose(); if (helper != null) helper.dispose();
-        factory.dispose(); egl.release();
+        if (closed) return;pauseInput(); closed = true;captureRevision++;cancelUnlock=true;secureInputWorker.shutdownNow(); handler.removeCallbacksAndMessages(null);
+        final VideoCapturer oldCapture=capturer;if(oldCapture instanceof ActivatedCapturer)((ActivatedCapturer)oldCapture).requestStop();
+        // Stop/join and EGL disposal are serialized off the UI thread; no resource is
+        // reused by a new capture until the old decoder has actually terminated.
+        captureWorker.execute(()->{
+            if(oldCapture!=null){try{oldCapture.stopCapture();oldCapture.dispose();}catch(Exception ignored){}}
+            if(channel!=null){channel.unregisterObserver();channel.close();channel.dispose();}
+            pc.close();pc.dispose();
+            if(localTrack!=null)localTrack.dispose();if(source!=null)source.dispose();if(helper!=null)helper.dispose();
+            factory.dispose();egl.release();
+        });captureWorker.shutdown();
     }
 }

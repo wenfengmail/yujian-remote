@@ -142,7 +142,7 @@ public final class Session {
         try{
             JSONObject m=new JSONObject(raw);String t=m.optString("type");if(!t.equals("pong")&&!t.equals("candidate"))Log.i("RemoteAssist","signal="+t);
             if(t.equals("pong")){lastPong=SystemClock.elapsedRealtime();snapshot(m);if(!peerOnline&&authorized)recover("对端离线，等待原会话恢复…");return;}
-            if(t.equals("bound-device")){TrustedDevices.save(this,m);trustedSession=true;trustRequested=false;return;}
+            if(t.equals("bound-device")){if(TrustedDevices.save(this,m)){trustedSession=true;trustRequested=false;send(object("type","binding-ack","deviceId",m.optString("deviceId"),"sessionId",sessionId));}return;}
             if(t.equals("trusted-request")){
                 prepareTrusted(m,0,generation);return;
             }

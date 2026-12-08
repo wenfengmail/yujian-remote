@@ -19,15 +19,25 @@ final class TrustedDevices {
     static android.content.SharedPreferences prefs(Context c){return c.getSharedPreferences("trusted-devices",Context.MODE_PRIVATE);}
     static boolean bound(Context c,boolean host){return !prefs(c).getString((host?"host":"controller")+"Id","").isEmpty();}
     static boolean desired(Context c){return bound(c,true)&&prefs(c).getBoolean("standbyEnabled",false);}
-    static void save(Session s,JSONObject m){if(!s.host||!s.running||!s.authorized||!m.optString("deviceId").matches("[a-f0-9]{32}")||!m.optString("credential").matches("[a-f0-9]{64}"))return;prefs(s.context).edit().putString("hostId",m.optString("deviceId")).putString("hostKey",m.optString("credential")).putString("server",s.server).apply();s.status("可信浏览器已绑定");startStandby(s.context);}
+    static boolean save(Session s,JSONObject m){
+        String id=m.optString("deviceId"),key=m.optString("credential"),identity=m.optString("sessionId");
+        if(!s.host||!s.running||!s.authorized||!id.matches("[a-f0-9]{32}")||!key.matches("[a-f0-9]{64}")||(!identity.isEmpty()&&!s.sessionId.equals(identity)))return false;
+        android.content.SharedPreferences p=prefs(s.context);
+        boolean changed=!id.equals(p.getString("hostId",""))||!key.equals(p.getString("hostKey",""))||!s.server.equals(p.getString("server",""));
+        // Confirm persistence before acknowledging; duplicate delivery must not restart standby.
+        if(!p.edit().putString("hostId",id).putString("hostKey",key).putString("server",s.server).commit())return false;
+        if(changed&&enabled)disable();
+        s.status("可信浏览器已绑定");startStandby(s.context);return true;
+    }
     static void startStandby(Context c){prefs(c).edit().putBoolean("standbyEnabled",true).apply();c.startForegroundService(new Intent(c,ActivatedService.class).setAction("standby"));}
     static void enable(Context context){
         Context c=context.getApplicationContext();if(!desired(c)||enabled)return;appContext=c;enabled=true;epoch++;retries=0;
         ConnectivityManager cm=(ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+        final int generation=epoch;
         networkCallback=new ConnectivityManager.NetworkCallback(){
             private Network active;
-            public void onAvailable(Network n){main.post(()->{boolean changed=active!=null&&!active.equals(n);active=n;if(enabled&&changed){retries=0;schedule(c,0);}});}
-            public void onLost(Network n){main.post(()->{if(enabled&&n.equals(active)){active=null;Session.get(c).status("待命网络离线，等待恢复");schedule(c,1000);}});}
+            public void onAvailable(Network n){main.post(()->{if(generation!=epoch)return;boolean changed=active!=null&&!active.equals(n);active=n;if(enabled&&changed){retries=0;schedule(c,0);}});}
+            public void onLost(Network n){main.post(()->{if(generation==epoch&&enabled&&n.equals(active)){active=null;Session.get(c).status("待命网络离线，等待恢复");schedule(c,1000);}});}
         };cm.registerDefaultNetworkCallback(networkCallback);open(c,epoch);
     }
     private static void schedule(Context c,long delay){if(!enabled)return;if(retry!=null)main.removeCallbacks(retry);int generation=epoch;retry=()->{retry=null;if(enabled&&epoch==generation)open(c,generation);};main.postDelayed(retry,delay);}
