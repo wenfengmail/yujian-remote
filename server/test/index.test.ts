@@ -128,6 +128,26 @@ it("does not mint persistent trust until both endpoints are ready",async()=>{
   await SELF.fetch(url+"/end",{method:"POST",headers:{Authorization:`Bearer ${room.hostToken}`}});
   await runInDurableObject(env.ROOMS.getByName(room.code),async (_instance,state)=>{expect((await state.storage.get<{trustDevice?:string}>("state"))?.trustDevice).toBeUndefined();});host.close();controller.close();
 });
+it("replays persisted binding until role ACK, including socket replacement",async()=>{
+  const response=await SELF.fetch('https://example.com/rooms',{method:'POST',headers:{'CF-Connecting-IP':'binding-ack-test'}});
+  const room=await response.json() as {code:string;hostToken:string};const url=`https://example.com/rooms/${room.code}`;
+  const hr=await SELF.fetch(url+'/ws',{headers:{Upgrade:'websocket',Authorization:`Bearer ${room.hostToken}`}});const host=hr.webSocket!;host.accept();
+  const join=await SELF.fetch(url+'/join',{method:'POST',body:'{}',headers:{'CF-Connecting-IP':'binding-ack-test'}});const {controllerToken}=await join.json() as {controllerToken:string};
+  const cr=await SELF.fetch(url+'/ws',{headers:{Upgrade:'websocket',Authorization:`Bearer ${controllerToken}`}});const controller=cr.webSocket!;controller.accept();
+  const accept=waitMessage(controller,'accepted');host.send(JSON.stringify({type:'accept',control:true,trust:true}));const state=await accept;
+  const hb=waitMessage(host,'bound-device'),cb=waitMessage(controller,'bound-device');host.send(JSON.stringify({type:'pairing-ready',revision:0}));controller.send(JSON.stringify({type:'pairing-ready',revision:0}));const [h,c]=await Promise.all([hb,cb]);
+  expect(h.sessionId).toBe(state.sessionId);expect(c.sessionId).toBe(state.sessionId);
+  const replay=waitMessage(controller,'bound-device');controller.send(JSON.stringify({type:'ping'}));expect(await replay).toEqual(c);
+  const paused=waitMessage(host,'peer-paused');controller.close();await paused;
+  const rr=await SELF.fetch(url+'/ws',{headers:{Upgrade:'websocket',Authorization:`Bearer ${controllerToken}`,'X-Remote-Resume':'1'}});const resumed=rr.webSocket!;
+  const restored=waitMessage(resumed,'bound-device');resumed.accept();expect(await restored).toEqual(c);
+  // Wrong identity ACK cannot suppress redelivery.
+  const repeat=waitMessage(resumed,'bound-device');resumed.send(JSON.stringify({type:'binding-ack',deviceId:c.deviceId,sessionId:'wrong'}));resumed.send(JSON.stringify({type:'ping'}));expect(await repeat).toEqual(c);
+  resumed.send(JSON.stringify({type:'binding-ack',deviceId:c.deviceId,sessionId:state.sessionId}));host.send(JSON.stringify({type:'binding-ack',deviceId:h.deviceId,sessionId:state.sessionId}));
+  const pong=waitMessage(host,'pong');host.send(JSON.stringify({type:'ping'}));await pong;
+  await runInDurableObject(env.ROOMS.getByName(room.code),async(_instance,state)=>{const s=await state.storage.get<{binding?:unknown;trustDevice?:string}>('state');expect(s?.binding).toBeUndefined();expect(s?.trustDevice).toBe(h.deviceId);});
+  await SELF.fetch(url+'/end',{method:'POST',headers:{Authorization:`Bearer ${room.hostToken}`}});host.close();resumed.close();
+});
 it("binds trust explicitly, authorizes only the controller key, and revokes it",async()=>{
   const response=await SELF.fetch("https://example.com/rooms",{method:"POST"});
   const room=await response.json() as {code:string;hostToken:string};const url=`https://example.com/rooms/${room.code}`;
